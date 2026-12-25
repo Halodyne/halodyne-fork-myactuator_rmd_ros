@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -33,6 +34,7 @@
 #include <rclcpp/node.hpp>
 #include <rclcpp/time.hpp>
 #include <rclcpp_lifecycle/state.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 
 #include "myactuator_rmd_hardware/low_pass_filter.hpp"
@@ -323,7 +325,8 @@ namespace myactuator_rmd_hardware {
       // canonical ROS-side convention. read: joint_state = direction_sign_ *
       // raw; write: motor_cmd = direction_sign_ * canonical. +-1.0 only.
       double direction_sign_{1.0};
-      double torque_constant_;
+      double torque_constant_{std::numeric_limits<double>::quiet_NaN()};
+      double max_current_{15.0};  // effort-branch current clamp [A] (kt-independent guard, ADR 0008)
       double max_velocity_;
       std::chrono::milliseconds timeout_;
 
@@ -388,6 +391,12 @@ namespace myactuator_rmd_hardware {
 
       // Debug publisher for raw motion mode data
       rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr motion_debug_pub_;
+
+      // Raw multi-turn encoder position as received from the driver each async
+      // read, stamped at receive time. Feeds offline tuning of the velocity
+      // estimate filter (the OneEuroEstimator assumes a fixed dt; this carries
+      // the real per-sample timing the broadcaster-decimated /joint_states loses).
+      rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr raw_encoder_pub_;
 
   };
 

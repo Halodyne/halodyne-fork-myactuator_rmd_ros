@@ -33,6 +33,7 @@
 #include <rclcpp/node.hpp>
 #include <rclcpp/time.hpp>
 #include <rclcpp_lifecycle/state.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
 
 
 #include "myactuator_rmd_hardware/conversions.hpp"
@@ -76,10 +77,45 @@ namespace myactuator_rmd_hardware {
       RCLCPP_INFO(getLogger(), "Mounting direction not set, defaulting to '%+.1f'.", direction_sign_);
     }
     if (info_.hardware_parameters.find("torque_constant") != info_.hardware_parameters.end()) {
-      torque_constant_ = std::stod(info_.hardware_parameters["torque_constant"]);
+      try {
+        torque_constant_ = std::stod(info_.hardware_parameters["torque_constant"]);
+      } catch (const std::exception& e) {
+        RCLCPP_FATAL(getLogger(), "Could not parse hardware 'torque_constant' ('%s'): %s",
+          info_.hardware_parameters["torque_constant"].c_str(), e.what());
+        return CallbackReturn::ERROR;
+      }
+      if (!std::isfinite(torque_constant_) || torque_constant_ <= 0.0) {
+        RCLCPP_FATAL(getLogger(), "Hardware 'torque_constant' must be finite and > 0.0, got '%f'!",
+          torque_constant_);
+        return CallbackReturn::ERROR;
+      }
+      RCLCPP_INFO(getLogger(), "Using torque_constant='%f' Nm/A.", torque_constant_);
     } else {
       torque_constant_ = std::numeric_limits<double>::quiet_NaN();
       RCLCPP_ERROR(getLogger(), "Could not parse torque constant, won't be able to use torque interface!");
+    }
+    // Per-actuator current clamp (A) applied after the Nm->A conversion in the
+    // effort branch: the primary, kt-independent hard safety guard (ADR 0008).
+    if (info_.hardware_parameters.find("max_current") != info_.hardware_parameters.end()) {
+      try {
+        max_current_ = std::stod(info_.hardware_parameters["max_current"]);
+      } catch (const std::exception& e) {
+        RCLCPP_FATAL(getLogger(), "Could not parse hardware 'max_current' ('%s'): %s",
+          info_.hardware_parameters["max_current"].c_str(), e.what());
+        return CallbackReturn::ERROR;
+      }
+      if (!std::isfinite(max_current_)) {
+        RCLCPP_FATAL(getLogger(), "Hardware 'max_current' must be finite, got '%f'!", max_current_);
+        return CallbackReturn::ERROR;
+      }
+      if (max_current_ <= 0.0) {
+        RCLCPP_WARN(getLogger(), "max_current <= 0 ('%f' A): effort-branch current clamp is DISABLED!", max_current_);
+      } else {
+        RCLCPP_INFO(getLogger(), "Using effort current clamp max_current='%f' A.", max_current_);
+      }
+    } else {
+      max_current_ = 15.0;
+      RCLCPP_WARN(getLogger(), "max_current not set, defaulting to '%f' A (kt-independent hard current guard).", max_current_);
     }
     if (info_.hardware_parameters.find("max_velocity") != info_.hardware_parameters.end()) {
       max_velocity_ = std::stod(info_.hardware_parameters["max_velocity"]);
@@ -165,6 +201,8 @@ namespace myactuator_rmd_hardware {
     param_node_ = rclcpp::Node::make_shared("motor_" + id_str + "_params");
     motion_debug_pub_ = param_node_->create_publisher<std_msgs::msg::Float64MultiArray>(
       "motor_" + id_str + "_motion_raw", 10);
+    raw_encoder_pub_ = param_node_->create_publisher<sensor_msgs::msg::JointState>(
+      "motor_" + id_str + "_encoder_raw", 10);
     param_node_->declare_parameter("velocity_min_cutoff", oe_min_cutoff);
     param_node_->declare_parameter("velocity_beta", oe_beta);
     param_node_->declare_parameter("velocity_d_cutoff", oe_d_cutoff);
@@ -446,8 +484,13 @@ namespace myactuator_rmd_hardware {
         }
         velocity_interface_claimed = true;
       } else if (start_interface == info_.joints.at(0).name + "/" + hardware_interface::HW_IF_EFFORT) {
-        if (std::isnan(torque_constant_)) {
-          RCLCPP_ERROR(getLogger(), "Can't claim effort interface: Invalid torque constant!");
+        if (!std::isfinite(torque_constant_) || torque_constant_ <= 0.0) {
+          RCLCPP_ERROR(getLogger(), "Can't claim effort interface: Invalid torque constant ('%f')!",
+            torque_constant_);
+          return hardware_interface::return_type::ERROR;
+        } else if (!std::isfinite(max_current_)) {
+          RCLCPP_ERROR(getLogger(), "Can't claim effort interface: Invalid max_current ('%f')!",
+            max_current_);
           return hardware_interface::return_type::ERROR;
         } else if (position_interface_claimed || velocity_interface_claimed) {
           RCLCPP_ERROR(getLogger(), "Can't claim effort interface: Conflicting interface!");
@@ -519,6 +562,21 @@ namespace myactuator_rmd_hardware {
       } else if (start_interface == info_.joints.at(0).name + "/" + hardware_interface::HW_IF_EFFORT) {
         effort_interface_running_.store(true);
         RCLCPP_INFO(getLogger(), "Starting effort interface...");
+        // Host-torque (effort) puts the whole control loop on the host: on a host
+        // stall the motor holds its last commanded current unless the motor's own
+        // 0xB3 comm-interruption protection (timeout_) is armed to autonomously
+        // drop current (ADR 0008 comm-timeout backstop). Warn loudly if it is
+        // disabled so running host-torque without the hardware backstop is never
+        // silent. Set a nonzero `timeout` hardware param (recommended >= 200 ms;
+        // see the halo_1 bring-up README) to arm it.
+        if (timeout_ == std::chrono::milliseconds(0)) {
+          RCLCPP_WARN(getLogger(),
+            "Motor %u: effort (host-torque) interface started but the 0xB3 CAN "
+            "comm-timeout backstop is DISABLED (timeout=0). A host stall will hold "
+            "the last commanded current. Set a nonzero `timeout` hardware param "
+            "(recommended >= 200 ms) before enabling host-torque on hardware.",
+            actuator_id_);
+        }
       }
     }
 
@@ -565,11 +623,31 @@ namespace myactuator_rmd_hardware {
   }
 
   void MyActuatorRmdHardwareInterface::asyncThread(std::chrono::milliseconds const& cycle_time) {
+    // Drain any straggler reply left in driver_'s receive buffer. Both the
+    // pipelined host-torque loop (0xA1 + 0x92) and the startup/offline probe +
+    // settle sequence (0xB5 -> 0xB3 -> 0x92) share the single driver_ socket:
+    // a late reply arriving after a recv timeout would otherwise linger and shift
+    // subsequent sendRecv replies off by one (e.g. a permanent 0xB5 <-> 0xB3
+    // ProtocolException livelock during offline probing). Only driver_ is
+    // drained; the motion branch's 0x500 reply lives on motion_driver_.
+    auto flush_rx_buffer = [this]() {
+      if (actuator_interface_) {
+        try {
+          actuator_interface_->flushReceiveBuffer();
+        } catch (const std::exception& flush_e) {
+          RCLCPP_WARN(getLogger(), "Motor %u receive-buffer flush failed: %s", actuator_id_, flush_e.what());
+        } catch (...) {
+          RCLCPP_WARN(getLogger(), "Motor %u receive-buffer flush failed (unknown exception)", actuator_id_);
+        }
+      }
+    };
+
     if (motor_online_.load()) {
       try {
         actuator_interface_->setTimeout(timeout_);
       } catch (const std::exception& e) {
         RCLCPP_WARN(getLogger(), "Motor %u failed to set timeout: %s", actuator_id_, e.what());
+        flush_rx_buffer();
         motor_online_.store(false);
         motor_first_reading_valid_.store(false);
       }
@@ -605,7 +683,8 @@ namespace myactuator_rmd_hardware {
         async_motion_kd_command_.load(), async_motion_tff_command_.load()};
     };
 
-    auto go_offline = [this, &offline_tick_counter, &ever_trusted, &have_settle_sample]() {
+    auto go_offline = [this, &offline_tick_counter, &ever_trusted, &have_settle_sample, &flush_rx_buffer]() {
+      flush_rx_buffer();
       motor_online_.store(false);
       motor_first_reading_valid_.store(false);
       async_motor_state_.store(ever_trusted ? kMotorStateDropped : kMotorStateNeverOnline);
@@ -613,7 +692,8 @@ namespace myactuator_rmd_hardware {
       offline_tick_counter = 0;
     };
 
-    auto handle_error = [this, &consecutive_errors, &first_error_logged, &go_offline](const std::exception& e) {
+    auto handle_error = [this, &consecutive_errors, &first_error_logged, &go_offline, &flush_rx_buffer](
+      const std::exception& e) {
       consecutive_errors++;
       if (!first_error_logged) {
         RCLCPP_WARN(getLogger(), "Motor %u CAN error: %s", actuator_id_, e.what());
@@ -623,7 +703,29 @@ namespace myactuator_rmd_hardware {
         RCLCPP_ERROR(getLogger(), "Motor %u went offline after %d consecutive errors",
           actuator_id_, MAX_CONSECUTIVE_ERRORS);
         go_offline();
+      } else {
+        flush_rx_buffer();
       }
+    };
+
+    // Raw encoder position publisher. position_rad is the unsigned, motor-frame
+    // multi-turn angle exactly as received and fed into the velocity estimator,
+    // stamped at receive time so the velocity-estimate filter can be tuned or
+    // replayed offline against the true sample timing. Pre-allocate the message
+    // once outside the loop and skip publishing when no subscriber is attached
+    // so the 500 Hz SCHED_FIFO loop performs zero per-tick vector allocations.
+    sensor_msgs::msg::JointState raw_encoder_msg;
+    raw_encoder_msg.name = {info_.joints.empty() ? std::string{} : info_.joints.at(0).name};
+    raw_encoder_msg.position.resize(1, 0.0);
+    auto publish_raw_encoder = [this, &raw_encoder_msg](double const position_rad) {
+      if (!raw_encoder_pub_ || !param_node_ ||
+          (raw_encoder_pub_->get_subscription_count() == 0 &&
+           raw_encoder_pub_->get_intra_process_subscription_count() == 0)) {
+        return;
+      }
+      raw_encoder_msg.header.stamp = param_node_->now();
+      raw_encoder_msg.position[0] = position_rad;
+      raw_encoder_pub_->publish(raw_encoder_msg);
     };
 
 #ifdef MYACTUATOR_RMD_HARDWARE__ASYNC_LOOP_STATS
@@ -645,6 +747,7 @@ namespace myactuator_rmd_hardware {
         offline_tick_counter++;
         if (offline_tick_counter >= probe_interval_ticks) {
           offline_tick_counter = 0;
+          flush_rx_buffer();
           try {
             (void)actuator_interface_->getMotorModel();
             actuator_interface_->setTimeout(timeout_);
@@ -749,8 +852,63 @@ namespace myactuator_rmd_hardware {
           double const cmd {hold_until_fresh ? 0.0 : async_velocity_command_.load()};
           feedback_ = actuator_interface_->sendVelocitySetpoint(radToDeg(direction_sign_ * cmd));
         } else if (effort_interface_running_) {
-          double const cmd {hold_until_fresh ? 0.0 : async_effort_command_.load()};
-          feedback_ = actuator_interface_->sendTorqueSetpoint(direction_sign_ * cmd, torque_constant_);
+          // Pipelined host-torque: send the torque command (0xA1) and the fine
+          // angle read (0x92) back-to-back, then collect both replies dispatched
+          // by command byte. This overlaps the two round-trip latencies (like the
+          // motion branch below), saving ~0.75ms per cycle and enabling 500Hz.
+          // Sign the canonical effort command into the motor frame (ADR 0006:
+          // write = direction * canonical). The 0x92 angle is read back and
+          // un-signed on state export (read = direction * raw), exactly as motion.
+          // Honor the startup/reconnect hold latch: command 0.0 Nm until a fresh
+          // controller command arrives after position trust is established.
+          double const effort_cmd {hold_until_fresh ? 0.0 : async_effort_command_.load()};
+          actuator_interface_->sendTorqueSetpointAsync(
+            static_cast<float>(direction_sign_ * effort_cmd),
+            static_cast<float>(torque_constant_),
+            static_cast<float>(max_current_));
+          actuator_interface_->sendGetMultiTurnAngle();
+          auto const torque_angle = actuator_interface_->recvTorqueAndAngle();
+#ifdef MYACTUATOR_RMD_HARDWARE__ASYNC_LOOP_STATS
+          {
+            auto const io_end {std::chrono::steady_clock::now()};
+            double const io_us {std::chrono::duration<double, std::micro>(io_end - now).count()};
+            total_io_us += io_us;
+            if (io_us > max_io_us) max_io_us = io_us;
+            ++loop_count;
+            if (io_end > wakeup_time) ++overrun_count;
+            if (io_end - stats_start >= stats_interval) {
+              double const actual_rate = static_cast<double>(loop_count) /
+                std::chrono::duration<double>(io_end - stats_start).count();
+              RCLCPP_INFO(getLogger(),
+                "Async loop [id=%u]: rate=%.1f Hz, io_mean=%.0f us, io_max=%.0f us, overruns=%lu/%lu (%.1f%%)",
+                actuator_id_, actual_rate, total_io_us / loop_count, max_io_us,
+                overrun_count, loop_count,
+                100.0 * static_cast<double>(overrun_count) / loop_count);
+              loop_count = 0;
+              overrun_count = 0;
+              total_io_us = 0.0;
+              max_io_us = 0.0;
+              stats_start = io_end;
+            }
+          }
+#endif
+          auto const position_rad = degToRad(torque_angle.angle);
+          async_position_state_.store(direction_sign_ * position_rad);
+          // Effort state on the pipelined host-torque path is RAW current (the
+          // effort_alpha / effort_low_pass_filter_ is intentionally NOT applied
+          // here, matching the motion branch). See the effort_alpha note in the
+          // hardware README.
+          async_effort_state_.store(direction_sign_ * currentToTorque(torque_angle.feedback.current, torque_constant_));
+          publish_raw_encoder(position_rad);
+          auto const velocity_rad = velocity_estimator_->update(position_rad);
+          async_velocity_state_.store(direction_sign_ * velocity_rad);
+          feedback_.shaft_angle = torque_angle.angle;
+          feedback_.shaft_speed = radToDeg(velocity_rad);
+          feedback_.current = torque_angle.feedback.current;
+          consecutive_errors = 0;
+          first_error_logged = false;
+          std::this_thread::sleep_until(wakeup_time);
+          continue;
         } else if (motion_interface_running_) {
           // Clamp kp/kd to [0, 4095] and cast to uint16_t
           auto clamp12 = [](double x) -> std::uint16_t {
@@ -800,6 +958,7 @@ namespace myactuator_rmd_hardware {
           auto const position_rad = degToRad(position);
           async_position_state_.store(direction_sign_ * position_rad);
           async_effort_state_.store(direction_sign_ * response.getTorque());
+          publish_raw_encoder(position_rad);
           auto const velocity_rad = velocity_estimator_->update(position_rad);
           async_velocity_state_.store(direction_sign_ * velocity_rad);
           // Publish raw motion debug data: [cmd_pos, cmd_vel, raw_pos, raw_vel, torque]
@@ -821,6 +980,7 @@ namespace myactuator_rmd_hardware {
         }
 
         double const position_state {feedback_.shaft_angle};
+        publish_raw_encoder(degToRad(position_state));
         double velocity_state {feedback_.shaft_speed};
         if (velocity_low_pass_filter_) {
           velocity_state = velocity_low_pass_filter_->apply(velocity_state);
