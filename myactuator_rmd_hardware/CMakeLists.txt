@@ -6,6 +6,7 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 find_package(ament_cmake REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
 find_package(hardware_interface REQUIRED)
 find_package(myactuator_rmd REQUIRED)
 find_package(pluginlib REQUIRED)
@@ -39,6 +40,7 @@ target_link_libraries(${PROJECT_NAME}
   atomic
 )
 ament_target_dependencies(${PROJECT_NAME}
+  diagnostic_msgs
   hardware_interface
   myactuator_rmd
   pluginlib
@@ -60,6 +62,26 @@ install(TARGETS ${PROJECT_NAME}
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_drive_telemetry
+    test/test_drive_telemetry.cpp
+    TIMEOUT 120
+  )
+  if(TARGET test_drive_telemetry)
+    target_link_libraries(test_drive_telemetry
+      ${PROJECT_NAME}
+    )
+    ament_target_dependencies(test_drive_telemetry
+      diagnostic_msgs
+      hardware_interface
+      myactuator_rmd
+      rclcpp
+      rclcpp_lifecycle
+    )
+  endif()
+endif()
 
 ament_export_targets(export_${PROJECT_NAME}
   HAS_LIBRARY_TARGET

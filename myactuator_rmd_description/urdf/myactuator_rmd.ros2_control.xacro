@@ -7,6 +7,7 @@
                                                           torque_constant timeout direction:=1.0
                                                           max_current:=15.0
                                                           encoder_counts_per_rev:=0
+                                                          telemetry_rate_hz:=1.0
                                                           velocity_min_cutoff:=1.0 velocity_beta:=5.0 velocity_d_cutoff:=1.0">
     <ros2_control name="${name}" type="actuator">
       <hardware>
@@ -26,6 +27,8 @@
           <!-- Per-actuator current clamp [A] for the effort branch: the primary,
                kt-independent hard safety guard (ADR 0008). Applied after Nm->A. -->
           <param name="max_current">${max_current}</param>
+          <!-- Low-rate 0x9A drive telemetry polling rate [Hz] (<= 0 disables; clamped <= 2.0) -->
+          <param name="telemetry_rate_hz">${telemetry_rate_hz}</param>
           <!-- Low-pass filter constant for velocity -->
           <param name="velocity_alpha">${velocity_alpha}</param>
           <!-- Low-pass filter constant for effort -->

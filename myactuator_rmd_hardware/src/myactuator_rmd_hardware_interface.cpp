@@ -1,8 +1,10 @@
 #include "myactuator_rmd_hardware/myactuator_rmd_hardware_interface.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -18,7 +20,12 @@
 
 #include <myactuator_rmd/can/exceptions.hpp>
 #include <myactuator_rmd/exceptions.hpp>
+#include <myactuator_rmd/protocol/command_type.hpp>
+#include <myactuator_rmd/protocol/requests.hpp>
+#include <myactuator_rmd/protocol/responses.hpp>
 
+#include <diagnostic_msgs/msg/diagnostic_status.hpp>
+#include <diagnostic_msgs/msg/key_value.hpp>
 #include <hardware_interface/actuator_interface.hpp>
 #include <hardware_interface/handle.hpp>
 #include <hardware_interface/hardware_info.hpp>
@@ -53,6 +60,13 @@ namespace myactuator_rmd_hardware {
   }
 
   CallbackReturn MyActuatorRmdHardwareInterface::on_configure(rclcpp_lifecycle::State const& /*previous_state*/) {
+    // Guard against re-configure (e.g. after on_error): ensure no previous
+    // async thread or parameter spin thread is still running before recreating them.
+    if (async_thread_.joinable()) {
+      stopAsyncThread();
+    }
+    stopParamNode();
+
     if (info_.hardware_parameters.find("ifname") != info_.hardware_parameters.end()) {
       ifname_ = info_.hardware_parameters["ifname"];
     } else {
@@ -178,7 +192,43 @@ namespace myactuator_rmd_hardware {
     } else {
       RCLCPP_INFO(getLogger(), "Using 0x92 multi-turn angle feedback (0.01 deg/LSB).");
     }
-    driver_ = std::make_unique<myactuator_rmd::CanDriver>(ifname_);
+    if (info_.hardware_parameters.find("telemetry_rate_hz") != info_.hardware_parameters.end()) {
+      try {
+        telemetry_rate_hz_ = std::stod(info_.hardware_parameters["telemetry_rate_hz"]);
+      } catch (const std::exception& e) {
+        RCLCPP_FATAL(getLogger(), "Could not parse hardware 'telemetry_rate_hz' ('%s'): %s",
+          info_.hardware_parameters["telemetry_rate_hz"].c_str(), e.what());
+        return CallbackReturn::ERROR;
+      }
+      if (!std::isfinite(telemetry_rate_hz_)) {
+        RCLCPP_FATAL(getLogger(), "Hardware 'telemetry_rate_hz' must be finite, got '%f'!",
+          telemetry_rate_hz_);
+        return CallbackReturn::ERROR;
+      }
+      if (telemetry_rate_hz_ > kMaxTelemetryRateHz) {
+        RCLCPP_WARN(getLogger(),
+          "Hardware 'telemetry_rate_hz' (%.2f Hz) exceeds %.2f Hz cap; clamping to %.2f Hz.",
+          telemetry_rate_hz_, kMaxTelemetryRateHz, kMaxTelemetryRateHz);
+        telemetry_rate_hz_ = kMaxTelemetryRateHz;
+      } else if (telemetry_rate_hz_ <= 0.0) {
+        telemetry_rate_hz_ = 0.0;
+        RCLCPP_WARN(getLogger(), "telemetry_rate_hz <= 0: 0x9A drive telemetry polling is DISABLED.");
+      } else if (telemetry_rate_hz_ < kMinTelemetryRateHz) {
+        RCLCPP_WARN(getLogger(),
+          "Hardware 'telemetry_rate_hz' (%g Hz) is below %.2f Hz minimum; disabling 0x9A polling.",
+          telemetry_rate_hz_, kMinTelemetryRateHz);
+        telemetry_rate_hz_ = 0.0;
+      } else {
+        RCLCPP_INFO(getLogger(), "Using 0x9A drive telemetry rate '%.2f' Hz.", telemetry_rate_hz_);
+      }
+    } else {
+      telemetry_rate_hz_ = kDefaultTelemetryRateHz;
+      RCLCPP_INFO(getLogger(), "telemetry_rate_hz not set, defaulting to '%.2f' Hz.", telemetry_rate_hz_);
+    }
+    status1_interval_ticks_.store(
+      compute_status1_interval_ticks(telemetry_rate_hz_, cycle_time_), std::memory_order_relaxed);
+
+    driver_ = std::make_unique<TimedCanDriver>(ifname_);
     actuator_interface_ = std::make_unique<myactuator_rmd::ActuatorInterface>(*driver_, actuator_id_);
     motion_driver_ = std::make_unique<myactuator_rmd::motion_mode::CanDriver>(ifname_);
     motion_actuator_interface_ = std::make_unique<myactuator_rmd::motion_mode::ActuatorInterface>(*motion_driver_, actuator_id_);
@@ -190,16 +240,50 @@ namespace myactuator_rmd_hardware {
       RCLCPP_INFO(getLogger(), "Failed to create motion mode actuator interface!");
       return CallbackReturn::ERROR;
     }
+
+    telemetry_snapshot_ = DriveTelemetrySnapshot{};
+    telemetry_snapshot_.motor_state = kMotorStateNeverOnline;
+    effort_ticks_.store(0U, std::memory_order_relaxed);
+    effort_overruns_.store(0U, std::memory_order_relaxed);
+    effort_max_io_ns_.store(0U, std::memory_order_relaxed);
+    effort_status1_ticks_.store(0U, std::memory_order_relaxed);
+
     try {
       std::string const motor_model {actuator_interface_->getMotorModel()};
-      RCLCPP_INFO(getLogger(), "Started actuator interface for actuator model '%s'!", motor_model.c_str());
+      telemetry_snapshot_.model_valid = copy_trimmed_ascii(
+        telemetry_snapshot_.motor_model, motor_model.data(), motor_model.size());
+      RCLCPP_INFO(getLogger(), "Started actuator interface for actuator model '%s'!",
+        telemetry_snapshot_.model_valid ? telemetry_snapshot_.motor_model : motor_model.c_str());
       motor_online_.store(true);
+      telemetry_snapshot_.online = true;
+
+      // Query firmware version date (0xB2) once at bring-up; failure must not
+      // prevent motor startup.
+      try {
+        std::uint32_t const ver {actuator_interface_->getVersionDate()};
+        telemetry_snapshot_.version_date = ver;
+        telemetry_snapshot_.version_valid = (ver != 0U);
+        RCLCPP_INFO(getLogger(), "Motor %u firmware version date (0xB2): %u", actuator_id_, ver);
+      } catch (const std::exception& ver_e) {
+        RCLCPP_WARN(getLogger(),
+          "Motor %u failed to read firmware version date (0xB2) at startup (%s); continuing without version",
+          actuator_id_, ver_e.what());
+        telemetry_snapshot_.version_date = 0U;
+        telemetry_snapshot_.version_valid = false;
+        try {
+          actuator_interface_->flushReceiveBuffer();
+        } catch (...) {
+        }
+      }
     } catch (const std::exception& e) {
       RCLCPP_WARN(getLogger(), "Motor %u not responding at startup (%s), will probe in background",
         actuator_id_, e.what());
       motor_online_.store(false);
       motor_first_reading_valid_.store(false);
+      telemetry_snapshot_.online = false;
+      telemetry_snapshot_.motor_state = kMotorStateNeverOnline;
     }
+    telemetry_buffer_.write(telemetry_snapshot_);
     // Parse 1-Euro filter parameters from URDF hardware parameters
     double oe_min_cutoff = 1.0;
     double oe_beta = 5.0;
@@ -220,21 +304,25 @@ namespace myactuator_rmd_hardware {
     double const dt_s = cycle_time_.count() / 1000.0;
     velocity_estimator_ = std::make_unique<OneEuroEstimator>(dt_s, oe_min_cutoff, oe_beta, oe_d_cutoff);
 
-    // Create parameter node for runtime tuning
+    // Create parameter node for runtime tuning and non-RT drive telemetry
     auto const id_str = std::to_string(actuator_id_);
     param_node_ = rclcpp::Node::make_shared("motor_" + id_str + "_params");
     motion_debug_pub_ = param_node_->create_publisher<std_msgs::msg::Float64MultiArray>(
       "motor_" + id_str + "_motion_raw", 10);
     raw_encoder_pub_ = param_node_->create_publisher<sensor_msgs::msg::JointState>(
       "motor_" + id_str + "_encoder_raw", 10);
+    drive_telemetry_pub_ = param_node_->create_publisher<diagnostic_msgs::msg::DiagnosticStatus>(
+      "/myactuator_rmd/drive_telemetry", rclcpp::QoS(10).reliable().durability_volatile());
     param_node_->declare_parameter("velocity_min_cutoff", oe_min_cutoff);
     param_node_->declare_parameter("velocity_beta", oe_beta);
     param_node_->declare_parameter("velocity_d_cutoff", oe_d_cutoff);
     param_node_->declare_parameter("encoder_counts_per_rev", parsed_cpr);
+    param_node_->declare_parameter("telemetry_rate_hz", telemetry_rate_hz_);
     param_callback_handle_ = param_node_->add_on_set_parameters_callback(
       [this](const std::vector<rclcpp::Parameter>& params) {
         rcl_interfaces::msg::SetParametersResult result;
         result.successful = true;
+        // Validate before applying any update.
         for (auto const& p : params) {
           if (p.get_name() == "encoder_counts_per_rev") {
             if (p.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER) {
@@ -246,6 +334,23 @@ namespace myactuator_rmd_hardware {
             if (cpr != 0 && (cpr < 1024 || cpr > 16777216)) {
               result.successful = false;
               result.reason = "encoder_counts_per_rev must be 0 or in [1024, 16777216]";
+              return result;
+            }
+          } else if (p.get_name() == "telemetry_rate_hz") {
+            if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE &&
+                p.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER) {
+              result.successful = false;
+              result.reason = "telemetry_rate_hz must be numeric";
+              return result;
+            }
+            double const rate = (p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER)
+              ? static_cast<double>(p.as_int())
+              : p.as_double();
+            bool const valid_rate = std::isfinite(rate) &&
+              (rate == 0.0 || (rate >= kMinTelemetryRateHz && rate <= kMaxTelemetryRateHz));
+            if (!valid_rate) {
+              result.successful = false;
+              result.reason = "telemetry_rate_hz must be 0.0 (disabled) or finite within [0.05, 2.0] Hz";
               return result;
             }
           }
@@ -265,12 +370,22 @@ namespace myactuator_rmd_hardware {
             encoder_counts_per_rev_.store(cpr, std::memory_order_relaxed);
             RCLCPP_INFO(getLogger(), "Motor %u encoder_counts_per_rev set to %d (%s)",
               actuator_id_, cpr, cpr > 0 ? "0x60 counts" : "0x92 0.01 deg");
+          } else if (p.get_name() == "telemetry_rate_hz") {
+            double const rate = (p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER)
+              ? static_cast<double>(p.as_int())
+              : p.as_double();
+            int const interval = compute_status1_interval_ticks(rate, cycle_time_);
+            status1_interval_ticks_.store(interval, std::memory_order_relaxed);
+            RCLCPP_INFO(getLogger(), "Motor %u telemetry_rate_hz set to %.2f Hz (interval=%d ticks)",
+              actuator_id_, rate, interval);
           }
         }
         return result;
       });
+    drive_telemetry_timer_ = param_node_->create_wall_timer(
+      std::chrono::seconds(1), [this]() { publishDriveTelemetry(); });
 
-    // Spin param node in background thread for runtime parameter updates
+    // Spin param node in background thread for runtime parameter updates and 1 Hz telemetry
     param_executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
     param_executor_->add_node(param_node_);
     param_spin_thread_ = std::thread([this]() {
@@ -284,32 +399,45 @@ namespace myactuator_rmd_hardware {
     stop_async_thread_.store(false);
     if (!startAsyncThread(cycle_time_)) {
       RCLCPP_FATAL(getLogger(), "Failed to start async thread!");
+      stopParamNode();
       return CallbackReturn::ERROR;
     }
 
     return CallbackReturn::SUCCESS;
   }
 
-  CallbackReturn MyActuatorRmdHardwareInterface::on_cleanup(rclcpp_lifecycle::State const& /*previous_state*/) {
-    stopAsyncThread();
+  void MyActuatorRmdHardwareInterface::stopParamNode() {
+    if (drive_telemetry_timer_) {
+      drive_telemetry_timer_->cancel();
+    }
     if (param_executor_) {
       param_executor_->cancel();
     }
     if (param_spin_thread_.joinable()) {
       param_spin_thread_.join();
     }
+    drive_telemetry_timer_.reset();
+    drive_telemetry_pub_.reset();
+    motion_debug_pub_.reset();
+    raw_encoder_pub_.reset();
+    param_callback_handle_.reset();
+    if (param_executor_ && param_node_) {
+      param_executor_->remove_node(param_node_);
+    }
+    param_executor_.reset();
+    param_node_.reset();
+  }
+
+  CallbackReturn MyActuatorRmdHardwareInterface::on_cleanup(rclcpp_lifecycle::State const& /*previous_state*/) {
+    stopAsyncThread();
+    stopParamNode();
     stopActuatorSafely(true, "on_cleanup");
     return CallbackReturn::SUCCESS;
   }
 
   CallbackReturn MyActuatorRmdHardwareInterface::on_shutdown(rclcpp_lifecycle::State const& /*previous_state*/) {
     stopAsyncThread();
-    if (param_executor_) {
-      param_executor_->cancel();
-    }
-    if (param_spin_thread_.joinable()) {
-      param_spin_thread_.join();
-    }
+    stopParamNode();
     stopActuatorSafely(true, "on_shutdown");
     return CallbackReturn::SUCCESS;
   }
@@ -335,12 +463,18 @@ namespace myactuator_rmd_hardware {
     // No loop is running from here on: the position is no longer live.
     motor_first_reading_valid_.store(false);
     async_motor_state_.store(kMotorStateDropped);
+    telemetry_snapshot_.online = false;
+    telemetry_snapshot_.motor_state = kMotorStateDropped;
+    telemetry_snapshot_.status1_valid = false;
+    telemetry_snapshot_.feedback_temp_valid = false;
+    telemetry_buffer_.write(telemetry_snapshot_);
     stopActuatorSafely(false, "on_deactivate");
     return CallbackReturn::SUCCESS;
   }
   
   CallbackReturn MyActuatorRmdHardwareInterface::on_error(rclcpp_lifecycle::State const& /*previous_state*/) {
     stopAsyncThread();
+    stopParamNode();
     stopActuatorSafely(false, "on_error");
     if (actuator_interface_) {
       try {
@@ -695,14 +829,86 @@ namespace myactuator_rmd_hardware {
         flush_rx_buffer();
         motor_online_.store(false);
         motor_first_reading_valid_.store(false);
+        telemetry_snapshot_.online = false;
+        telemetry_snapshot_.status1_valid = false;
+        telemetry_snapshot_.feedback_temp_valid = false;
+        telemetry_buffer_.write(telemetry_snapshot_);
       }
     }
 
     constexpr int MAX_CONSECUTIVE_ERRORS = 5;
+    constexpr int MAX_CONSECUTIVE_STATUS1_ERRORS = 3;
+    constexpr std::chrono::microseconds kDefaultCanRecvTimeout {std::chrono::seconds(1)};
+    // Bound wait on an optional 0x9A reply well below the 200 ms 0xB3 comm-timeout
+    // backstop (5 ms is ~3.5x the ~1.4 ms hardware CAN RTT).
+    constexpr std::chrono::microseconds kStatus1RecvTimeout {std::chrono::milliseconds(5)};
     int consecutive_errors = 0;
+    int consecutive_status1_errors = 0;
     bool first_error_logged = false;
     int offline_tick_counter = 0;
     int const probe_interval_ticks = std::max(1, static_cast<int>(500 / cycle_time.count()));
+
+    struct ScopedRecvTimeout {
+      TimedCanDriver& drv;
+      std::chrono::microseconds restore;
+      bool active {false};
+      ScopedRecvTimeout(
+        TimedCanDriver& d,
+        std::chrono::microseconds const bound,
+        std::chrono::microseconds const restore_timeout) noexcept
+      : drv{d}, restore{restore_timeout} {
+        try {
+          drv.setRecvTimeout(bound);
+          active = true;
+        } catch (...) {
+        }
+      }
+      ~ScopedRecvTimeout() noexcept {
+        if (active) {
+          try {
+            drv.setRecvTimeout(restore);
+          } catch (...) {
+          }
+        }
+      }
+    };
+
+    // Low-rate 0x9A (MotorStatus1) polling cadence, staggered by actuator_id_
+    // parity so azimuth (id=1) and elevation (id=2) are 500 ms apart on CAN.
+    auto staggered_status1_start = [this](int const interval) noexcept -> int {
+      if (interval <= 0) {
+        return 0;
+      }
+      int const half {interval / 2};
+      return ((actuator_id_ % 2U) == 1U)
+        ? (interval - 1)
+        : ((half > 0) ? (half - 1) : 0);
+    };
+    int last_status1_interval {status1_interval_ticks_.load(std::memory_order_relaxed)};
+    int status1_tick_counter {staggered_status1_start(last_status1_interval)};
+
+    auto record_status1_error = [this, &consecutive_status1_errors]() noexcept {
+      ++telemetry_snapshot_.status1_errors;
+      ++consecutive_status1_errors;
+      if (consecutive_status1_errors >= MAX_CONSECUTIVE_STATUS1_ERRORS) {
+        telemetry_snapshot_.status1_valid = false;
+      }
+    };
+
+    auto apply_status1 = [this, &consecutive_status1_errors, &record_status1_error](
+      myactuator_rmd::MotorStatus1 const& status1) noexcept {
+      if (std::isfinite(status1.voltage)) {
+        consecutive_status1_errors = 0;
+        telemetry_snapshot_.status1_valid = true;
+        telemetry_snapshot_.status1_temperature_c = static_cast<std::int32_t>(status1.temperature);
+        telemetry_snapshot_.bus_voltage_v = status1.voltage;
+        telemetry_snapshot_.brake_released = status1.is_brake_released;
+        telemetry_snapshot_.error_code = static_cast<std::uint16_t>(status1.error_code);
+        ++telemetry_snapshot_.status1_seq;
+      } else {
+        record_status1_error();
+      }
+    };
 
     // Liveness / trust bookkeeping (async thread only).
     bool ever_trusted = false;            // a position has been trusted at least once
@@ -728,11 +934,19 @@ namespace myactuator_rmd_hardware {
         async_motion_kd_command_.load(), async_motion_tff_command_.load()};
     };
 
-    auto go_offline = [this, &offline_tick_counter, &ever_trusted, &have_settle_sample, &flush_rx_buffer]() {
+    auto go_offline = [this, &offline_tick_counter, &ever_trusted, &have_settle_sample,
+                       &consecutive_status1_errors, &flush_rx_buffer]() {
       flush_rx_buffer();
       motor_online_.store(false);
       motor_first_reading_valid_.store(false);
-      async_motor_state_.store(ever_trusted ? kMotorStateDropped : kMotorStateNeverOnline);
+      double const new_state {ever_trusted ? kMotorStateDropped : kMotorStateNeverOnline};
+      async_motor_state_.store(new_state);
+      telemetry_snapshot_.online = false;
+      telemetry_snapshot_.motor_state = new_state;
+      telemetry_snapshot_.status1_valid = false;
+      telemetry_snapshot_.feedback_temp_valid = false;
+      telemetry_buffer_.write(telemetry_snapshot_);
+      consecutive_status1_errors = 0;
       have_settle_sample = false;
       offline_tick_counter = 0;
     };
@@ -783,6 +997,16 @@ namespace myactuator_rmd_hardware {
 #endif
 
     auto wakeup_time {std::chrono::steady_clock::now()};
+    // Resync wakeup_time after any overrun (e.g. CAN timeout or dropped 0x9A)
+    // so recovery never emits a zero-sleep burst of back-to-back CAN frames.
+    auto sleep_next_cycle = [&wakeup_time]() {
+      auto const post_io {std::chrono::steady_clock::now()};
+      if (wakeup_time < post_io) {
+        wakeup_time = post_io;
+      }
+      std::this_thread::sleep_until(wakeup_time);
+    };
+
     while (!stop_async_thread_) {
       auto const now {std::chrono::steady_clock::now()};
       wakeup_time += cycle_time;
@@ -794,13 +1018,35 @@ namespace myactuator_rmd_hardware {
           offline_tick_counter = 0;
           flush_rx_buffer();
           try {
-            (void)actuator_interface_->getMotorModel();
+            std::string const motor_model {actuator_interface_->getMotorModel()};
             actuator_interface_->setTimeout(timeout_);
+            telemetry_snapshot_.model_valid = copy_trimmed_ascii(
+              telemetry_snapshot_.motor_model, motor_model.data(), motor_model.size());
+            // Query firmware version date (0xB2) on reconnect; failure must not
+            // block the motor from coming online.
+            try {
+              std::uint32_t const ver {actuator_interface_->getVersionDate()};
+              telemetry_snapshot_.version_date = ver;
+              telemetry_snapshot_.version_valid = (ver != 0U);
+            } catch (const std::exception& ver_e) {
+              RCLCPP_WARN(getLogger(),
+                "Motor %u failed to read firmware version date (0xB2) on reconnect (%s)",
+                actuator_id_, ver_e.what());
+              telemetry_snapshot_.version_date = 0U;
+              telemetry_snapshot_.version_valid = false;
+              flush_rx_buffer();
+            }
+            telemetry_snapshot_.online = true;
+            telemetry_snapshot_.status1_valid = false;
+            telemetry_snapshot_.feedback_temp_valid = false;
+            telemetry_buffer_.write(telemetry_snapshot_);
+
             motor_online_.store(true);
             motor_first_reading_valid_.store(false);
             online_since = std::chrono::steady_clock::now();
             have_settle_sample = false;
             consecutive_errors = 0;
+            consecutive_status1_errors = 0;
             first_error_logged = false;
             RCLCPP_INFO(getLogger(), "Motor %u is answering; waiting %ld ms for the encoder to settle "
               "before trusting its position", actuator_id_, static_cast<long>(ENCODER_SETTLE_TIME.count()));
@@ -808,7 +1054,7 @@ namespace myactuator_rmd_hardware {
             // Still offline
           }
         }
-        std::this_thread::sleep_until(wakeup_time);
+        sleep_next_cycle();
         continue;
       }
 
@@ -842,6 +1088,12 @@ namespace myactuator_rmd_hardware {
             hold_until_fresh = true;
             motor_first_reading_valid_.store(true);
             async_motor_state_.store(kMotorStateOnline);
+            telemetry_snapshot_.online = true;
+            telemetry_snapshot_.motor_state = kMotorStateOnline;
+            telemetry_buffer_.write(telemetry_snapshot_);
+            last_status1_interval = status1_interval_ticks_.load(std::memory_order_relaxed);
+            status1_tick_counter = staggered_status1_start(last_status1_interval);
+            consecutive_status1_errors = 0;
             RCLCPP_INFO(getLogger(), "Motor %u position trusted (%.2f deg)%s; holding until a fresh command arrives",
               actuator_id_, angle_deg, ever_trusted ? " after reconnect" : "");
             ever_trusted = true;
@@ -850,7 +1102,7 @@ namespace myactuator_rmd_hardware {
           RCLCPP_WARN(getLogger(), "Motor %u reading during settle failed: %s", actuator_id_, e.what());
           go_offline();
         }
-        std::this_thread::sleep_until(wakeup_time);
+        sleep_next_cycle();
         continue;
       }
 
@@ -891,6 +1143,27 @@ namespace myactuator_rmd_hardware {
       }
 
       // --- NORMAL OPERATION ---
+      int const status1_interval {status1_interval_ticks_.load(std::memory_order_relaxed)};
+      if (status1_interval != last_status1_interval) {
+        last_status1_interval = status1_interval;
+        status1_tick_counter = staggered_status1_start(status1_interval);
+        if (status1_interval == 0) {
+          consecutive_status1_errors = 0;
+          if (telemetry_snapshot_.status1_valid) {
+            telemetry_snapshot_.status1_valid = false;
+            telemetry_buffer_.write(telemetry_snapshot_);
+          }
+        }
+      }
+      bool status1_due {false};
+      if (status1_interval > 0) {
+        ++status1_tick_counter;
+        if (status1_tick_counter >= status1_interval) {
+          status1_tick_counter = 0;
+          status1_due = true;
+        }
+      }
+
       try {
         // While the hold latch is set, every mode gets a no-motion command: the
         // measured (canonical) position, zero velocity/torque, zero gains.
@@ -903,16 +1176,34 @@ namespace myactuator_rmd_hardware {
           feedback_ = actuator_interface_->sendVelocitySetpoint(radToDeg(direction_sign_ * cmd));
         } else if (effort_interface_running_) {
           // Pipelined host-torque: send the torque command (0xA1) and the fine
-          // angle read (0x92) back-to-back, then collect both replies dispatched
-          // by command byte. This overlaps the two round-trip latencies (like the
-          // motion branch below), saving ~0.75ms per cycle and enabling 500Hz.
+          // angle read (0x92) back-to-back (plus 0x9A at ~1 Hz when status1_due),
+          // then collect replies dispatched by command byte. This overlaps round-trip
+          // latencies, enabling 500 Hz operation with zero steady-state heap allocation.
           // Sign the canonical effort command into the motor frame (ADR 0006:
           // write = direction * canonical). The 0x92 angle is read back and
           // un-signed on state export (read = direction * raw), exactly as motion.
           // Honor the startup/reconnect hold latch: command 0.0 Nm until a fresh
           // controller command arrives after position trust is established.
+          struct ScopedAllocGuard {
+            void (*hook)(bool) noexcept;
+            explicit ScopedAllocGuard(void (*h)(bool) noexcept) noexcept : hook{h} {
+              if (hook != nullptr) {
+                hook(true);
+              }
+            }
+            ~ScopedAllocGuard() noexcept {
+              if (hook != nullptr) {
+                hook(false);
+              }
+            }
+          };
+          auto const alloc_hook = rt_alloc_guard_hook_.load(std::memory_order_relaxed);
+          ScopedAllocGuard const alloc_guard {alloc_hook};
+
           double const effort_cmd {hold_until_fresh ? 0.0 : async_effort_command_.load()};
           int const cpr {encoder_counts_per_rev_.load(std::memory_order_relaxed)};
+          double const cpr_d {(cpr > 0) ? static_cast<double>(cpr) : 131072.0};
+          myactuator_rmd::TorqueAngleFeedback torque_angle {};
           actuator_interface_->sendTorqueSetpointAsync(
             static_cast<float>(direction_sign_ * effort_cmd),
             static_cast<float>(torque_constant_),
@@ -922,12 +1213,110 @@ namespace myactuator_rmd_hardware {
           } else {
             actuator_interface_->sendGetMultiTurnAngle();
           }
-          auto const torque_angle = actuator_interface_->recvTorqueAndAngle(
-            (cpr > 0) ? static_cast<double>(cpr) : 131072.0);
+          if (!status1_due) {
+            torque_angle = actuator_interface_->recvTorqueAndAngle(cpr_d);
+          } else {
+            driver_->send(myactuator_rmd::GetMotorStatus1Request{}, actuator_id_);
+
+            bool got_torque {false};
+            bool got_angle {false};
+            bool got_status1 {false};
+            bool status1_err_counted {false};
+            myactuator_rmd::MotorStatus1 status1 {};
+            for (int i = 0; i < 3; ++i) {
+              std::array<std::uint8_t, 8> raw {};
+              bool const only_status1_remaining {got_torque && got_angle && !got_status1};
+              try {
+                if (only_status1_remaining) {
+                  // Both essential control replies already arrived: bound wait on
+                  // optional 0x9A to kStatus1RecvTimeout (5 ms) so a dropped 0x9A
+                  // never stalls the loop for 1 s or trips the 0xB3 backstop.
+                  ScopedRecvTimeout const bounded {*driver_, kStatus1RecvTimeout, kDefaultCanRecvTimeout};
+                  raw = driver_->recv(actuator_id_);
+                } else {
+                  raw = driver_->recv(actuator_id_);
+                }
+              } catch (const std::exception&) {
+                if (got_torque && got_angle) {
+                  // Control replies already received; only 0x9A failed/timed out.
+                  // Drain RX buffer and keep the 500 Hz control tick intact.
+                  flush_rx_buffer();
+                  record_status1_error();
+                  status1_err_counted = true;
+                  break;
+                }
+                throw;
+              }
+              switch (raw[0]) {
+                case static_cast<std::uint8_t>(myactuator_rmd::CommandType::TORQUE_CLOSED_LOOP_CONTROL): {
+                  myactuator_rmd::SetTorqueResponse const response {raw};
+                  torque_angle.feedback = response.getStatus();
+                  got_torque = true;
+                  break;
+                }
+                case static_cast<std::uint8_t>(myactuator_rmd::CommandType::READ_MULTI_TURN_ANGLE): {
+                  myactuator_rmd::GetMultiTurnAngleResponse const response {raw};
+                  torque_angle.angle = response.getAngle();
+                  torque_angle.angle_deg = static_cast<double>(torque_angle.angle);
+                  got_angle = true;
+                  break;
+                }
+                case static_cast<std::uint8_t>(myactuator_rmd::CommandType::READ_MULTI_TURN_ENCODER_POSITION): {
+                  myactuator_rmd::GetMultiTurnEncoderPositionResponse const response {raw};
+                  torque_angle.angle_deg = static_cast<double>(response.getPosition()) * (360.0 / cpr_d);
+                  torque_angle.angle = static_cast<float>(torque_angle.angle_deg);
+                  got_angle = true;
+                  break;
+                }
+                case static_cast<std::uint8_t>(myactuator_rmd::CommandType::READ_MOTOR_STATUS_1_AND_ERROR_FLAG): {
+                  myactuator_rmd::GetMotorStatus1Response const response {raw};
+                  status1 = response.getStatus();
+                  got_status1 = true;
+                  break;
+                }
+                default: {
+                  record_status1_error();
+                  telemetry_buffer_.write(telemetry_snapshot_);
+                  throw myactuator_rmd::ProtocolException(
+                    "Unexpected command byte in pipelined host-torque+status1 reply");
+                }
+              }
+            }
+            if (!got_torque || !got_angle) {
+              if (!status1_err_counted) {
+                record_status1_error();
+              }
+              telemetry_buffer_.write(telemetry_snapshot_);
+              throw myactuator_rmd::ProtocolException(
+                "Incomplete pipelined host-torque+status1 reply");
+            }
+            if (got_status1) {
+              apply_status1(status1);
+            } else if (!status1_err_counted) {
+              // e.g. duplicate control frame consumed the 3rd slot; drain any
+              // late/queued 0x9A so it cannot poison the next cycle's recv.
+              flush_rx_buffer();
+              record_status1_error();
+            }
+            effort_status1_ticks_.fetch_add(1U, std::memory_order_relaxed);
+          }
+
+          auto const io_end {std::chrono::steady_clock::now()};
+          auto const io_ns_signed = std::chrono::duration_cast<std::chrono::nanoseconds>(io_end - now).count();
+          std::uint64_t const io_ns = (io_ns_signed > 0) ? static_cast<std::uint64_t>(io_ns_signed) : 0U;
+          std::uint64_t const budget_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(cycle_time).count());
+          effort_ticks_.fetch_add(1U, std::memory_order_relaxed);
+          if (io_ns > budget_ns) {
+            effort_overruns_.fetch_add(1U, std::memory_order_relaxed);
+          }
+          std::uint64_t prev_max = effort_max_io_ns_.load(std::memory_order_relaxed);
+          while (io_ns > prev_max &&
+                 !effort_max_io_ns_.compare_exchange_weak(prev_max, io_ns, std::memory_order_relaxed)) {
+          }
 #ifdef MYACTUATOR_RMD_HARDWARE__ASYNC_LOOP_STATS
           {
-            auto const io_end {std::chrono::steady_clock::now()};
-            double const io_us {std::chrono::duration<double, std::micro>(io_end - now).count()};
+            double const io_us {static_cast<double>(io_ns) / 1000.0};
             total_io_us += io_us;
             if (io_us > max_io_us) max_io_us = io_us;
             ++loop_count;
@@ -958,12 +1347,16 @@ namespace myactuator_rmd_hardware {
           publish_raw_encoder(position_rad);
           auto const velocity_rad = velocity_estimator_->update(position_rad);
           async_velocity_state_.store(direction_sign_ * velocity_rad);
+          feedback_.temperature = torque_angle.feedback.temperature;
           feedback_.shaft_angle = torque_angle.angle;
           feedback_.shaft_speed = radToDeg(velocity_rad);
           feedback_.current = torque_angle.feedback.current;
+          telemetry_snapshot_.feedback_temperature_c = static_cast<std::int32_t>(torque_angle.feedback.temperature);
+          telemetry_snapshot_.feedback_temp_valid = true;
+          telemetry_buffer_.write(telemetry_snapshot_);
           consecutive_errors = 0;
           first_error_logged = false;
-          std::this_thread::sleep_until(wakeup_time);
+          sleep_next_cycle();
           continue;
         } else if (motion_interface_running_) {
           // Clamp kp/kd to [0, 4095] and cast to uint16_t
@@ -977,16 +1370,75 @@ namespace myactuator_rmd_hardware {
           auto const kp = hold_until_fresh ? std::uint16_t{0} : clamp12(async_motion_kp_command_.load());
           auto const kd = hold_until_fresh ? std::uint16_t{0} : clamp12(async_motion_kd_command_.load());
           auto const tff = hold_until_fresh ? 0.0 : async_motion_tff_command_.load();
-          // Interleaved send/recv: send both commands first, then receive both
-          // responses. This overlaps the motor processing time for the angle
-          // request with the wait for the motion mode response, saving ~0.75ms
-          // per cycle and enabling 500Hz operation.
-          // Sign the canonical command into the motor frame (p, v, tff are
-          // the motion command; kp/kd are gains and must NOT be signed).
-          motion_actuator_interface_->sendMotionModeControl(static_cast<float>(direction_sign_ * p), static_cast<float>(direction_sign_ * v), kp, kd, static_cast<float>(direction_sign_ * tff));
+          // Interleaved send/recv: send commands first, then receive responses.
+          // When status1_due, pipeline 0x9A on driver_ alongside 0x92 so there is
+          // no extra sequential RTT.
+          motion_actuator_interface_->sendMotionModeControl(
+            static_cast<float>(direction_sign_ * p),
+            static_cast<float>(direction_sign_ * v),
+            kp, kd,
+            static_cast<float>(direction_sign_ * tff));
           actuator_interface_->sendGetMultiTurnAngle();
+          if (status1_due) {
+            driver_->send(myactuator_rmd::GetMotorStatus1Request{}, actuator_id_);
+          }
           auto response = motion_actuator_interface_->recvMotionModeControl();
-          auto const position = actuator_interface_->recvGetMultiTurnAngle();
+          float position {0.0f};
+          if (!status1_due) {
+            position = actuator_interface_->recvGetMultiTurnAngle();
+          } else {
+            bool got_angle {false};
+            bool got_status1 {false};
+            bool status1_err_counted {false};
+            myactuator_rmd::MotorStatus1 status1 {};
+            for (int i = 0; i < 2; ++i) {
+              std::array<std::uint8_t, 8> raw {};
+              bool const only_status1_remaining {got_angle && !got_status1};
+              try {
+                if (only_status1_remaining) {
+                  ScopedRecvTimeout const bounded {*driver_, kStatus1RecvTimeout, kDefaultCanRecvTimeout};
+                  raw = driver_->recv(actuator_id_);
+                } else {
+                  raw = driver_->recv(actuator_id_);
+                }
+              } catch (const std::exception&) {
+                if (got_angle) {
+                  flush_rx_buffer();
+                  record_status1_error();
+                  status1_err_counted = true;
+                  break;
+                }
+                throw;
+              }
+              if (raw[0] == static_cast<std::uint8_t>(myactuator_rmd::CommandType::READ_MULTI_TURN_ANGLE)) {
+                myactuator_rmd::GetMultiTurnAngleResponse const resp {raw};
+                position = resp.getAngle();
+                got_angle = true;
+              } else if (raw[0] == static_cast<std::uint8_t>(myactuator_rmd::CommandType::READ_MOTOR_STATUS_1_AND_ERROR_FLAG)) {
+                myactuator_rmd::GetMotorStatus1Response const resp {raw};
+                status1 = resp.getStatus();
+                got_status1 = true;
+              } else {
+                record_status1_error();
+                telemetry_buffer_.write(telemetry_snapshot_);
+                throw myactuator_rmd::ProtocolException(
+                  "Unexpected command byte in motion+status1 reply");
+              }
+            }
+            if (!got_angle) {
+              if (!status1_err_counted) {
+                record_status1_error();
+              }
+              telemetry_buffer_.write(telemetry_snapshot_);
+              throw myactuator_rmd::ProtocolException("Missing multi-turn angle in motion+status1 reply");
+            }
+            if (got_status1) {
+              apply_status1(status1);
+            } else if (!status1_err_counted) {
+              flush_rx_buffer();
+              record_status1_error();
+            }
+          }
 #ifdef MYACTUATOR_RMD_HARDWARE__ASYNC_LOOP_STATS
           {
             auto const io_end {std::chrono::steady_clock::now()};
@@ -1018,7 +1470,7 @@ namespace myactuator_rmd_hardware {
           auto const velocity_rad = velocity_estimator_->update(position_rad);
           async_velocity_state_.store(direction_sign_ * velocity_rad);
           // Publish raw motion debug data: [cmd_pos, cmd_vel, raw_pos, raw_vel, torque]
-          {
+          if (motion_debug_pub_) {
             std_msgs::msg::Float64MultiArray msg;
             msg.data = {p, v, position_rad, static_cast<double>(response.getVelocity()),
                         static_cast<double>(response.getTorque())};
@@ -1027,9 +1479,12 @@ namespace myactuator_rmd_hardware {
           feedback_.shaft_angle = position;
           feedback_.shaft_speed = radToDeg(velocity_rad);
           feedback_.current = torqueToCurrent(response.getTorque(), torque_constant_);
+          if (status1_due) {
+            telemetry_buffer_.write(telemetry_snapshot_);
+          }
           consecutive_errors = 0;
           first_error_logged = false;
-          std::this_thread::sleep_until(wakeup_time);
+          sleep_next_cycle();
           continue;
         } else {
           feedback_ = actuator_interface_->getMotorStatus2();
@@ -1049,6 +1504,27 @@ namespace myactuator_rmd_hardware {
         async_velocity_state_.store(direction_sign_ * degToRad(velocity_state));
         async_effort_state_.store(direction_sign_ * currentToTorque(current_state, torque_constant_));
 
+        // Capture closed-loop/status2 temperature and optional 1 Hz 0x9A AFTER
+        // control/state export. Isolate 0x9A failures so a transient status1
+        // timeout never drops a healthy motor offline.
+        telemetry_snapshot_.feedback_temperature_c = static_cast<std::int32_t>(feedback_.temperature);
+        telemetry_snapshot_.feedback_temp_valid = true;
+        if (status1_due) {
+          try {
+            ScopedRecvTimeout const bounded {*driver_, kStatus1RecvTimeout, kDefaultCanRecvTimeout};
+            myactuator_rmd::MotorStatus1 const status1 {actuator_interface_->getMotorStatus1()};
+            apply_status1(status1);
+          } catch (const std::exception& s1_e) {
+            flush_rx_buffer();
+            record_status1_error();
+            if (param_node_) {
+              RCLCPP_WARN_THROTTLE(getLogger(), *param_node_->get_clock(), 5000,
+                "Motor %u 0x9A status1 query failed: %s", actuator_id_, s1_e.what());
+            }
+          }
+        }
+        telemetry_buffer_.write(telemetry_snapshot_);
+
         consecutive_errors = 0;
         first_error_logged = false;
       } catch (const myactuator_rmd::can::Exception& e) {
@@ -1059,7 +1535,7 @@ namespace myactuator_rmd_hardware {
         handle_error(e);
       }
 
-      std::this_thread::sleep_until(wakeup_time);
+      sleep_next_cycle();
     }
     // The 0xB3 backstop is deliberately NOT cleared here. Clearing it before
     // the stop command (as this used to) left a torque-mode motor with no
@@ -1147,6 +1623,124 @@ namespace myactuator_rmd_hardware {
     } catch (...) {
       RCLCPP_WARN(getLogger(), "Motor %u: clearing the comm timeout failed in %s.", actuator_id_, context);
     }
+  }
+
+  void MyActuatorRmdHardwareInterface::publishDriveTelemetry() {
+    if (!drive_telemetry_pub_) {
+      return;
+    }
+    DriveTelemetrySnapshot snap {};
+    if (!telemetry_buffer_.try_read(snap)) {
+      return;
+    }
+
+    using diagnostic_msgs::msg::DiagnosticStatus;
+    using diagnostic_msgs::msg::KeyValue;
+
+    DiagnosticStatus msg {};
+    msg.name = info_.joints.empty()
+      ? ("motor_" + std::to_string(actuator_id_))
+      : info_.joints.at(0).name;
+    msg.hardware_id = snap.model_valid ? std::string{snap.motor_model} : std::string{};
+
+    char const* motor_state_str = "UNKNOWN";
+    if (snap.motor_state == kMotorStateOnline) {
+      motor_state_str = "ONLINE";
+    } else if (snap.motor_state == kMotorStateDropped) {
+      motor_state_str = "DROPPED";
+    } else if (snap.motor_state == kMotorStateNeverOnline) {
+      motor_state_str = "NEVER_ONLINE";
+    }
+
+    if (snap.motor_state == kMotorStateDropped) {
+      msg.level = DiagnosticStatus::ERROR;
+      msg.message = snap.online ? "drive dropped (settling)" : "drive offline (dropped)";
+    } else if (!snap.online) {
+      msg.level = DiagnosticStatus::STALE;
+      msg.message = "drive never online";
+    } else if (snap.motor_state != kMotorStateOnline) {
+      msg.level = DiagnosticStatus::WARN;
+      msg.message = "drive settling";
+    } else if (snap.status1_valid && snap.error_code != 0U) {
+      msg.level = DiagnosticStatus::ERROR;
+      msg.message = "drive error";
+    } else if (!snap.status1_valid) {
+      msg.level = DiagnosticStatus::WARN;
+      msg.message = "status1 unavailable";
+    } else {
+      msg.level = DiagnosticStatus::OK;
+      msg.message = "nominal";
+    }
+
+    auto push_kv = [&msg](std::string key, std::string value) {
+      KeyValue kv {};
+      kv.key = std::move(key);
+      kv.value = std::move(value);
+      msg.values.push_back(std::move(kv));
+    };
+
+    msg.values.reserve(14U);
+    push_kv("motor_id", std::to_string(actuator_id_));
+    push_kv("online", snap.online ? "true" : "false");
+    push_kv("motor_state", motor_state_str);
+    push_kv("motor_model", snap.model_valid ? std::string{snap.motor_model} : std::string{});
+    push_kv("version_date", snap.version_valid ? std::to_string(snap.version_date) : std::string{});
+    push_kv("status1_valid", snap.status1_valid ? "true" : "false");
+
+    if (snap.status1_valid && std::isfinite(snap.bus_voltage_v)) {
+      char buf[32] {};
+      std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(snap.bus_voltage_v));
+      push_kv("bus_voltage_v", buf);
+    } else {
+      push_kv("bus_voltage_v", "");
+    }
+
+    if (snap.status1_valid) {
+      push_kv("motor_temperature_c", std::to_string(snap.status1_temperature_c));
+    } else {
+      push_kv("motor_temperature_c", "");
+    }
+
+    push_kv("feedback_temp_valid", snap.feedback_temp_valid ? "true" : "false");
+    if (snap.feedback_temp_valid) {
+      push_kv("feedback_temperature_c", std::to_string(snap.feedback_temperature_c));
+    } else {
+      push_kv("feedback_temperature_c", "");
+    }
+
+    if (snap.status1_valid) {
+      push_kv("brake_released", snap.brake_released ? "true" : "false");
+      char err_buf[16] {};
+      std::snprintf(err_buf, sizeof(err_buf), "0x%04x", static_cast<unsigned>(snap.error_code));
+      push_kv("error_code", err_buf);
+    } else {
+      push_kv("brake_released", "");
+      push_kv("error_code", "");
+    }
+
+    push_kv("status1_seq", std::to_string(snap.status1_seq));
+    push_kv("status1_errors", std::to_string(snap.status1_errors));
+
+    drive_telemetry_pub_->publish(msg);
+  }
+
+  MyActuatorRmdHardwareInterface::EffortLoopStats
+  MyActuatorRmdHardwareInterface::getEffortLoopStats() const noexcept {
+    EffortLoopStats stats {};
+    stats.ticks = effort_ticks_.load(std::memory_order_relaxed);
+    stats.overruns = effort_overruns_.load(std::memory_order_relaxed);
+    stats.max_io_ns = effort_max_io_ns_.load(std::memory_order_relaxed);
+    stats.status1_ticks = effort_status1_ticks_.load(std::memory_order_relaxed);
+    return stats;
+  }
+
+  void MyActuatorRmdHardwareInterface::setRtAllocGuardHook(void (*hook)(bool) noexcept) noexcept {
+    rt_alloc_guard_hook_.store(hook, std::memory_order_relaxed);
+  }
+
+  bool MyActuatorRmdHardwareInterface::readDriveTelemetrySnapshot(
+    DriveTelemetrySnapshot& out) const noexcept {
+    return telemetry_buffer_.try_read(out);
   }
 
   void MyActuatorRmdHardwareInterface::stopAsyncThread() {
