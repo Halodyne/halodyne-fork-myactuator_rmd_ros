@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <hardware_interface/actuator_interface.hpp>
 #include <hardware_interface/handle.hpp>
 #include <hardware_interface/hardware_info.hpp>
@@ -33,10 +34,12 @@
 #include <rclcpp/executors/single_threaded_executor.hpp>
 #include <rclcpp/node.hpp>
 #include <rclcpp/time.hpp>
+#include <rclcpp/timer.hpp>
 #include <rclcpp_lifecycle/state.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 
+#include "myactuator_rmd_hardware/drive_telemetry_buffer.hpp"
 #include "myactuator_rmd_hardware/low_pass_filter.hpp"
 #include "myactuator_rmd_hardware/velocity_estimators.hpp"
 #include "myactuator_rmd_hardware/visibility_control.hpp"
@@ -70,6 +73,15 @@ namespace myactuator_rmd_hardware {
   */
   inline constexpr std::chrono::milliseconds ENCODER_SETTLE_TIME {1500};
   inline constexpr double ENCODER_SETTLE_TOLERANCE_DEG {0.5};
+
+  /// Thin extension of myactuator_rmd::CanDriver promoting the inherited
+  /// can::Node::setRecvTimeout so optional 0x9A telemetry reads can use a short
+  /// bounded receive timeout without modifying the upstream driver library.
+  class TimedCanDriver : public myactuator_rmd::CanDriver {
+    public:
+      using myactuator_rmd::CanDriver::CanDriver;
+      using myactuator_rmd::can::Node::setRecvTimeout;
+  };
 
   /**\class MyActuatorRmdHardwareInterface
    * \brief
@@ -318,7 +330,40 @@ namespace myactuator_rmd_hardware {
        *    Name of the calling callback, for the log
       */
       void stopActuatorSafely(bool shutdown, char const* context) noexcept;
-      
+
+      /**\fn stopParamNode
+       * \brief
+       *    Cancel the diagnostic timer and parameter executor, join the
+       *    non-RT parameter spin thread, and release node resources cleanly.
+      */
+      void stopParamNode();
+
+      /**\fn publishDriveTelemetry
+       * \brief
+       *    1 Hz non-RT timer callback on param_node_ that reads the wait-free
+       *    seqlock snapshot and publishes diagnostic_msgs/DiagnosticStatus on
+       *    /myactuator_rmd/drive_telemetry.
+      */
+      void publishDriveTelemetry();
+
+      /// Non-allocating RT loop timing stats for effort_interface_running_
+      /// steady-state regression testing.
+      struct EffortLoopStats {
+        std::uint64_t ticks {0U};
+        std::uint64_t overruns {0U};
+        std::uint64_t max_io_ns {0U};
+        std::uint64_t status1_ticks {0U};
+      };
+
+      MYACTUATOR_RMD_HARDWARE_PUBLIC
+      EffortLoopStats getEffortLoopStats() const noexcept;
+
+      MYACTUATOR_RMD_HARDWARE_PUBLIC
+      void setRtAllocGuardHook(void (*hook)(bool) noexcept) noexcept;
+
+      MYACTUATOR_RMD_HARDWARE_PUBLIC
+      bool readDriveTelemetrySnapshot(DriveTelemetrySnapshot& out) const noexcept;
+
       std::string ifname_;
       std::uint32_t actuator_id_;
       // Hardware-level mounting sign: maps between the motor frame and the
@@ -329,6 +374,8 @@ namespace myactuator_rmd_hardware {
       double max_current_{15.0};  // effort-branch current clamp [A] (kt-independent guard, ADR 0008)
       double max_velocity_;
       std::chrono::milliseconds timeout_;
+      double telemetry_rate_hz_{kDefaultTelemetryRateHz};
+      std::atomic<int> status1_interval_ticks_{0};
 
       // Buffers only used by the main thread
       double position_state_;
@@ -350,7 +397,7 @@ namespace myactuator_rmd_hardware {
       std::thread async_thread_;
       std::chrono::milliseconds cycle_time_;
       // Never accessed by both threads at the same time
-      std::unique_ptr<myactuator_rmd::CanDriver> driver_;
+      std::unique_ptr<TimedCanDriver> driver_;
       std::unique_ptr<myactuator_rmd::ActuatorInterface> actuator_interface_;
       // Motion mode actuator interface
       std::unique_ptr<myactuator_rmd::motion_mode::CanDriver> motion_driver_;
@@ -399,6 +446,21 @@ namespace myactuator_rmd_hardware {
       // estimate filter (the OneEuroEstimator assumes a fixed dt; this carries
       // the real per-sample timing the broadcaster-decimated /joint_states loses).
       rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr raw_encoder_pub_;
+
+      // Wait-free RT -> non-RT drive telemetry handoff (specs/system-status-aggregator.md §8.3).
+      // telemetry_snapshot_ is written only by on_configure (before async_thread_ starts),
+      // async_thread_ while running, and on_deactivate (after async_thread_ is joined).
+      DriveTelemetrySnapshot telemetry_snapshot_{};
+      DriveTelemetryBuffer telemetry_buffer_{};
+      rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticStatus>::SharedPtr drive_telemetry_pub_;
+      rclcpp::TimerBase::SharedPtr drive_telemetry_timer_;
+
+      // Non-allocating effort-branch RT loop timing stats and optional test hook.
+      std::atomic<std::uint64_t> effort_ticks_{0U};
+      std::atomic<std::uint64_t> effort_overruns_{0U};
+      std::atomic<std::uint64_t> effort_max_io_ns_{0U};
+      std::atomic<std::uint64_t> effort_status1_ticks_{0U};
+      std::atomic<void (*)(bool) noexcept> rt_alloc_guard_hook_{nullptr};
 
   };
 

@@ -23,6 +23,8 @@ For using it add the following lines to your URDF refering to the joint of inter
     <param name="effort_alpha">0.1</param>
     <!-- Optional: Cycle time of the asynchronous thread; defaults to 1ms (1000Hz) -->
     <param name="cycle_time">1</param>
+    <!-- Optional: Low-rate 0x9A drive telemetry polling rate in Hz (default 1.0, clamped <= 2.0, <= 0 disables) -->
+    <param name="telemetry_rate_hz">1.0</param>
   </hardware>
   <joint name="${joint_name}">
     <command_interface name="position"/>
@@ -44,4 +46,10 @@ The `ifname` has to correspond to the name of the CAN interface as shown by `$ i
 > **Note:** `effort_alpha` does **not** apply on the pipelined host-torque path (i.e. while the `effort` command interface is active). On that path the effort state is exported as **raw current** converted to torque, without the low-pass filter, matching the motion-mode branch. The `effort_alpha` filter only affects the effort state read in the idle/status-polling path. If a downstream safety monitor consumes the effort state expecting filtering, account for this.
 
 Similarly the cycle-time for the asynchronous thread interfacing the actuator through CAN can be specified. For examples refer to the `myactuator_rmd_description` package.
+
+## Drive Telemetry
+
+Each hardware interface instance queries `0xB5` (`getMotorModel`) and `0xB2` (`getVersionDate`) on startup/reconnect and interleaves `0x9A` (`getMotorStatus1`: bus voltage, motor temperature, brake release state, error bitmask) at `telemetry_rate_hz` (default `1.0 Hz`, capped at `2.0 Hz`, staggered by actuator ID parity; set `<= 0.0` at launch or via `ros2 param set /motor_<id>_params telemetry_rate_hz 0.0` to disable polling immediately).
+
+Telemetry crosses from the RT async CAN thread to the non-RT `motor_<id>_params` thread via a wait-free, zero-allocation seqlock and is published at 1 Hz as `diagnostic_msgs/DiagnosticStatus` on `/myactuator_rmd/drive_telemetry` (`RELIABLE`, `VOLATILE`, depth `10`).
 
