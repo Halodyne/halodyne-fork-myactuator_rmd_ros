@@ -381,6 +381,8 @@ namespace myactuator_rmd_hardware {
       // constants). Written by the async thread, read into motor_state_ by read().
       std::atomic<double> async_motor_state_{kMotorStateNeverOnline};
       double motor_state_{kMotorStateNeverOnline};
+      // 0 => default 0x92 (0.01 deg); >0 (e.g. 131072) => 0x60 multi-turn encoder counts/rev
+      std::atomic<int> encoder_counts_per_rev_{0};
 
       // 1-Euro velocity estimator (encoder-based, used in motion mode)
       rclcpp::Node::SharedPtr param_node_;
