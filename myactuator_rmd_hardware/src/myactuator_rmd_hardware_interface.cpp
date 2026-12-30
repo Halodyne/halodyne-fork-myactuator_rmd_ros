@@ -154,6 +154,30 @@ namespace myactuator_rmd_hardware {
     if (timeout_ == std::chrono::milliseconds(0)) {
       RCLCPP_INFO(getLogger(), "Timeout set to 0ms, it will not be used!");
     }
+    int parsed_cpr = 0;
+    if (info_.hardware_parameters.find("encoder_counts_per_rev") != info_.hardware_parameters.end()) {
+      try {
+        parsed_cpr = std::stoi(info_.hardware_parameters["encoder_counts_per_rev"]);
+      } catch (const std::exception& e) {
+        RCLCPP_FATAL(getLogger(), "Could not parse hardware 'encoder_counts_per_rev' ('%s'): %s",
+          info_.hardware_parameters["encoder_counts_per_rev"].c_str(), e.what());
+        return CallbackReturn::ERROR;
+      }
+      if (parsed_cpr != 0 && (parsed_cpr < 1024 || parsed_cpr > 16777216)) {
+        RCLCPP_FATAL(getLogger(),
+          "Hardware 'encoder_counts_per_rev' must be 0 (0x92 0.01 deg) or in [1024, 16777216] (0x60), got %d!",
+          parsed_cpr);
+        return CallbackReturn::ERROR;
+      }
+    }
+    encoder_counts_per_rev_.store(parsed_cpr, std::memory_order_relaxed);
+    if (parsed_cpr > 0) {
+      RCLCPP_INFO(getLogger(),
+        "Using 0x60 multi-turn encoder feedback (%d counts/rev = %.6f deg/LSB).",
+        parsed_cpr, 360.0 / static_cast<double>(parsed_cpr));
+    } else {
+      RCLCPP_INFO(getLogger(), "Using 0x92 multi-turn angle feedback (0.01 deg/LSB).");
+    }
     driver_ = std::make_unique<myactuator_rmd::CanDriver>(ifname_);
     actuator_interface_ = std::make_unique<myactuator_rmd::ActuatorInterface>(*driver_, actuator_id_);
     motion_driver_ = std::make_unique<myactuator_rmd::motion_mode::CanDriver>(ifname_);
@@ -206,8 +230,26 @@ namespace myactuator_rmd_hardware {
     param_node_->declare_parameter("velocity_min_cutoff", oe_min_cutoff);
     param_node_->declare_parameter("velocity_beta", oe_beta);
     param_node_->declare_parameter("velocity_d_cutoff", oe_d_cutoff);
+    param_node_->declare_parameter("encoder_counts_per_rev", parsed_cpr);
     param_callback_handle_ = param_node_->add_on_set_parameters_callback(
       [this](const std::vector<rclcpp::Parameter>& params) {
+        rcl_interfaces::msg::SetParametersResult result;
+        result.successful = true;
+        for (auto const& p : params) {
+          if (p.get_name() == "encoder_counts_per_rev") {
+            if (p.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER) {
+              result.successful = false;
+              result.reason = "encoder_counts_per_rev must be an integer";
+              return result;
+            }
+            auto const cpr = p.as_int();
+            if (cpr != 0 && (cpr < 1024 || cpr > 16777216)) {
+              result.successful = false;
+              result.reason = "encoder_counts_per_rev must be 0 or in [1024, 16777216]";
+              return result;
+            }
+          }
+        }
         for (auto const& p : params) {
           if (p.get_name() == "velocity_min_cutoff") {
             velocity_estimator_->setMinCutoff(p.as_double());
@@ -218,10 +260,13 @@ namespace myactuator_rmd_hardware {
           } else if (p.get_name() == "velocity_d_cutoff") {
             velocity_estimator_->setDCutoff(p.as_double());
             RCLCPP_INFO(getLogger(), "Motor %u velocity_d_cutoff set to %.2f", actuator_id_, p.as_double());
+          } else if (p.get_name() == "encoder_counts_per_rev") {
+            int const cpr = static_cast<int>(p.as_int());
+            encoder_counts_per_rev_.store(cpr, std::memory_order_relaxed);
+            RCLCPP_INFO(getLogger(), "Motor %u encoder_counts_per_rev set to %d (%s)",
+              actuator_id_, cpr, cpr > 0 ? "0x60 counts" : "0x92 0.01 deg");
           }
         }
-        rcl_interfaces::msg::SetParametersResult result;
-        result.successful = true;
         return result;
       });
 
@@ -772,7 +817,12 @@ namespace myactuator_rmd_hardware {
       // whole degrees and was the field that reported the power-up 0.0.
       if (!motor_first_reading_valid_.load()) {
         try {
-          double const angle_deg {static_cast<double>(actuator_interface_->getMultiTurnAngle())};
+          int const settle_cpr {encoder_counts_per_rev_.load(std::memory_order_relaxed)};
+          double const angle_deg {
+            (settle_cpr > 0) ?
+            (static_cast<double>(actuator_interface_->getMultiTurnEncoderPosition()) *
+              (360.0 / static_cast<double>(settle_cpr))) :
+            static_cast<double>(actuator_interface_->getMultiTurnAngle())};
           bool const settled_by_time {std::chrono::steady_clock::now() - online_since >= ENCODER_SETTLE_TIME};
           bool const agrees {have_settle_sample &&
             std::abs(angle_deg - settle_prev_deg) <= ENCODER_SETTLE_TOLERANCE_DEG};
@@ -862,12 +912,18 @@ namespace myactuator_rmd_hardware {
           // Honor the startup/reconnect hold latch: command 0.0 Nm until a fresh
           // controller command arrives after position trust is established.
           double const effort_cmd {hold_until_fresh ? 0.0 : async_effort_command_.load()};
+          int const cpr {encoder_counts_per_rev_.load(std::memory_order_relaxed)};
           actuator_interface_->sendTorqueSetpointAsync(
             static_cast<float>(direction_sign_ * effort_cmd),
             static_cast<float>(torque_constant_),
             static_cast<float>(max_current_));
-          actuator_interface_->sendGetMultiTurnAngle();
-          auto const torque_angle = actuator_interface_->recvTorqueAndAngle();
+          if (cpr > 0) {
+            actuator_interface_->sendGetMultiTurnEncoderPosition();
+          } else {
+            actuator_interface_->sendGetMultiTurnAngle();
+          }
+          auto const torque_angle = actuator_interface_->recvTorqueAndAngle(
+            (cpr > 0) ? static_cast<double>(cpr) : 131072.0);
 #ifdef MYACTUATOR_RMD_HARDWARE__ASYNC_LOOP_STATS
           {
             auto const io_end {std::chrono::steady_clock::now()};
@@ -892,7 +948,7 @@ namespace myactuator_rmd_hardware {
             }
           }
 #endif
-          auto const position_rad = degToRad(torque_angle.angle);
+          auto const position_rad = degToRad(torque_angle.angle_deg);
           async_position_state_.store(direction_sign_ * position_rad);
           // Effort state on the pipelined host-torque path is RAW current (the
           // effort_alpha / effort_low_pass_filter_ is intentionally NOT applied

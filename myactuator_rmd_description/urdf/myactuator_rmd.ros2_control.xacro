@@ -6,6 +6,7 @@
                                                           velocity_alpha effort_alpha
                                                           torque_constant timeout direction:=1.0
                                                           max_current:=15.0
+                                                          encoder_counts_per_rev:=0
                                                           velocity_min_cutoff:=1.0 velocity_beta:=5.0 velocity_d_cutoff:=1.0">
     <ros2_control name="${name}" type="actuator">
       <hardware>
@@ -31,6 +32,8 @@
           <param name="effort_alpha">${effort_alpha}</param>
           <!-- Timeout of the actuator -->
           <param name="timeout">${timeout}</param>
+          <!-- Optional 0x60 multi-turn encoder counts/rev (0 = default 0x92 0.01 deg; 131072 = 17-bit 0x60) -->
+          <param name="encoder_counts_per_rev">${encoder_counts_per_rev}</param>
           <!-- 1-Euro velocity estimator parameters (used in motion mode) -->
           <param name="velocity_min_cutoff">${velocity_min_cutoff}</param>
           <param name="velocity_beta">${velocity_beta}</param>
